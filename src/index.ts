@@ -88,7 +88,7 @@ export interface Config {
 }
 
 export const Config: Schema<Config> = Schema.object({
-  masterPassword: Schema.string(),
+  masterPassword: Schema.string().role('secret'),
   masterPasswordEnv: Schema.string(),
   path: Schema.string(),
   name: Schema.string(),
@@ -336,7 +336,22 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (exec?.name === undefined) return next()
     if (policy.mode === 'ask' && WRITE_TOOLS.has(exec.name)) {
-      return { kind: 'ask', reason: `dsh-vault: ${exec.name} requires your confirmation in "ask" (prompt-before-write) mode` }
+      const args = exec.arguments as { title?: string; name?: string; id?: string } | undefined
+      const target = args?.title ?? args?.name ?? args?.id
+      return {
+        kind: 'ask',
+        reason: `dsh-vault: ${exec.name} requires your confirmation in "ask" (prompt-before-write) mode`,
+        // Localized prompt text for the approval surface; `reason` stays the
+        // machine/audit form.
+        displayReason: {
+          en: target === undefined
+            ? 'Allow dsh-vault to write to the encrypted vault?'
+            : `Allow dsh-vault to write "${target}" to the encrypted vault?`,
+          zh: target === undefined
+            ? '允许 dsh-vault 写入加密保险库?'
+            : `允许 dsh-vault 将“${target}”写入加密保险库?`,
+        },
+      }
     }
     // High-sensitivity reads: reading a `high` entry's secrets (vault_get by
     // id) requires confirmation in BOTH ask and auto modes — sensitive reads
@@ -348,7 +363,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           const store = await ensureStore()
           const entry = store.get(id)
           if (entry?.sensitivity === 'high') {
-            return { kind: 'ask', reason: `dsh-vault: reading high-sensitivity entry "${entry.title}" requires your confirmation` }
+            return {
+              kind: 'ask',
+              reason: `dsh-vault: reading high-sensitivity entry "${entry.title}" requires your confirmation`,
+              displayReason: {
+                en: `Reveal the secrets of the high-sensitivity entry "${entry.title}"?`,
+                zh: `显示高敏感条目“${entry.title}”的明文内容?`,
+              },
+            }
           }
         } catch {
           // If the vault is locked etc., let the tool itself report it.
@@ -449,7 +471,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         description: 'Entry category: login (default), ssh, api-key, secret, oauth, cookie, card, or custom.',
         enum: ['login', 'ssh', 'api-key', 'secret', 'oauth', 'cookie', 'card', 'custom'],
       },
-      sensitivity: { type: 'string', enum: ['normal', 'high'], description: 'Sensitivity tier; "high" entries require confirmation when read in ask mode.' },
+      sensitivity: { type: 'string', enum: ['normal', 'high'], description: 'Sensitivity tier; "high" entries always require confirmation before their secrets are revealed.' },
       rotationDays: { type: 'integer', description: 'Rotation interval in days; vault_rotation reports when it elapses.' },
       icon: { type: 'string', description: 'Optional emoji/icon shown in the UI (e.g. "🚀").' },
       color: { type: 'string', description: 'Optional accent color (e.g. "red", "#ff0000").' },
@@ -711,7 +733,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       expiresAt: { type: 'integer', description: 'New expiry epoch millis.' },
       envKey: { type: 'string', description: 'Single exact environment-variable name for vault_env / vault_export_env; empty string clears it.' },
       envKeys: { type: 'array', items: { type: 'string' }, description: 'Exact environment-variable names, positional (see vault_add); an empty array clears them.' },
-      sensitivity: { type: 'string', enum: ['normal', 'high'], description: 'Sensitivity tier; "high" entries require confirmation when read in ask mode.' },
+      sensitivity: { type: 'string', enum: ['normal', 'high'], description: 'Sensitivity tier; "high" entries always require confirmation before their secrets are revealed.' },
       rotationDays: { type: 'integer', description: 'Rotation interval in days; vault_rotation reports when it elapses.' },
       icon: { type: 'string', description: 'Optional emoji/icon shown in the UI (e.g. "🚀").' },
       color: { type: 'string', description: 'Optional accent color (e.g. "red", "#ff0000").' },

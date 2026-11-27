@@ -185,6 +185,8 @@ dsh-vault 是一个面向 DeepSeek Harness 的安全加密插件：把你在使�
 
 dsh-vault 是一个 **bundle**(声明 `dsh.bundle` 的包):安装到 profile 后,它的 `cordis.patch.yml` 会自动插入 `vault` 插件行(按包名 `dsh-vault` 引用,主密码经 `DSH_VAULT_PASSWORD` 环境变量注入)。包内含自包含构建脚本,git 安装时会自动编译 `lib/`。
 
+**DSH 兼容范围:**清单声明 `engines.dsh: ^0.2.3-alpha.2`,即本构建实测的版本。声明后兼容性判定只看它(DSH peer 不再参与),因此更旧的 DSH 会以 `incompatible-version` 拒绝加载,而不是运行时才出错。审批提示会带上本地化文案(`displayReason`);浏览器半部通过 Web renderer 托管的延迟样式元信息交付 CSS。
+
 以下四种安装方式均已**端到端实测通过**(安装 → bundle 层被识别 → 插件激活且 7 个 `vault_*` 工具全部注册 → `vault_add`/`vault_get` 真实往返成功 → 卸载移除 layer):
 
 | 方式 | 命令 | 需构建 | 需 allowBuilds |

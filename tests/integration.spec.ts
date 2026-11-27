@@ -14,9 +14,23 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import * as VaultPlugin from '../src/index'
+
+/** Execute one tool through the batch API and return its single result. */
+async function executeToolOne(
+  ctx: Context, callId: string, name: string, args: unknown,
+): Promise<{ isError: boolean; value?: unknown; error?: { message?: string } }> {
+  const batch = await ctx.tools.execute({
+    signal,
+    calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
+  })
+  return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
+}
+
 
 const signal = new AbortController().signal
 let callCounter = 0
@@ -32,8 +46,10 @@ async function withContext<T>(
   const prevDshHome = process.env.DSH_HOME
   process.env.DSH_HOME = join(dir, 'dsh-home')
   try {
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolExecutor)
     // CRUD tests assume writes succeed; the access-mode tests pass their own
     // accessMode explicitly. Default to 'auto' here (no approval prompts).
     const mountConfig: Record<string, unknown> = {
@@ -64,12 +80,7 @@ async function withContext<T>(
 
 /** Execute one tool by name and return its normalized value (asserting success). */
 async function call(ctx: Context, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const result = await ctx.tools.execute({
-    signal,
-    callId: ToolCallId(`dsh-vault-call-${++callCounter}`),
-    name,
-    arguments: args,
-  })
+  const result = await executeToolOne(ctx, `dsh-vault-call-${++callCounter}`, name, args)
   assert.equal(result.isError, false, `tool ${name} failed: ${JSON.stringify(result)}`)
   return result.value as Record<string, unknown>
 }
@@ -299,12 +310,7 @@ test('vault_search enforces a sane limit and vault_update renames entries', asyn
 
     // Invalid limits are rejected (wrapped as isError), not silently accepted.
     for (const bad of [0, 101, 1.5]) {
-      const result = await ctx.tools.execute({
-        signal,
-        callId: ToolCallId(`dsh-vault-limit-${++callCounter}`),
-        name: 'vault_search',
-        arguments: { query: 'u', limit: bad },
-      })
+      const result = await executeToolOne(ctx, `dsh-vault-limit-${++callCounter}`, 'vault_search', { query: 'u', limit: bad })
       assert.equal(result.isError, true, `limit ${bad} should be rejected`)
     }
 
@@ -331,8 +337,10 @@ test('vault_totp rejects calls with a now override', async () => {
 test('vault requires a master password at configuration time', async () => {
   const ctx = new Context()
   try {
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolExecutor)
     await assert.rejects(
       async () => { await ctx.plugin(VaultPlugin, {}) },
       /configure masterPassword or masterPasswordEnv/,
@@ -346,22 +354,12 @@ test('vault requires a master password at configuration time', async () => {
 
 test('readonly mode rejects mutations but allows reads', async () => {
   await withContext(async ctx => {
-    const result = await ctx.tools.execute({
-      signal,
-      callId: ToolCallId(`dsh-vault-ro-${++callCounter}`),
-      name: 'vault_add',
-      arguments: { title: 'Blocked', apiKey: 'sk-123' },
-    })
+    const result = await executeToolOne(ctx, `dsh-vault-ro-${++callCounter}`, 'vault_add', { title: 'Blocked', apiKey: 'sk-123' })
     assert.equal(result.isError, true)
     assert.match((result.error?.message ?? ''), /readonly mode/)
 
     // Reads still work: search returns empty list, no error.
-    const search = await ctx.tools.execute({
-      signal,
-      callId: ToolCallId(`dsh-vault-ro-${++callCounter}`),
-      name: 'vault_search',
-      arguments: { query: 'anything' },
-    })
+    const search = await executeToolOne(ctx, `dsh-vault-ro-${++callCounter}`, 'vault_search', { query: 'anything' })
     assert.equal(search.isError, false)
     assert.deepEqual((search.value as { results: unknown[] }).results, [])
   }, { accessMode: 'readonly' })
@@ -413,23 +411,13 @@ test('setAccessMode persists the choice and mutates the shared policy', async ()
     const after = await gateway.setAccessMode('readonly')
     assert.equal(after.accessMode, 'readonly')
 
-    const result = await ctx.tools.execute({
-      signal,
-      callId: ToolCallId(`dsh-vault-sam-${++callCounter}`),
-      name: 'vault_add',
-      arguments: { title: 'Blocked after switch', apiKey: 'sk-1' },
-    })
+    const result = await executeToolOne(ctx, `dsh-vault-sam-${++callCounter}`, 'vault_add', { title: 'Blocked after switch', apiKey: 'sk-1' })
     assert.equal(result.isError, true)
     assert.match((result.error?.message ?? ''), /readonly mode/)
 
     // Switch back to auto — writes succeed without approval.
     await gateway.setAccessMode('auto')
-    const ok = await ctx.tools.execute({
-      signal,
-      callId: ToolCallId(`dsh-vault-sam-${++callCounter}`),
-      name: 'vault_add',
-      arguments: { title: 'Allowed', apiKey: 'sk-2' },
-    })
+    const ok = await executeToolOne(ctx, `dsh-vault-sam-${++callCounter}`, 'vault_add', { title: 'Allowed', apiKey: 'sk-2' })
     assert.equal(ok.isError, false)
     assert.ok((ok.value as { id: string }).id)
   })
@@ -439,22 +427,12 @@ test('ask mode routes writes through the pre-execute approval gate', async () =>
   await withContext(async ctx => {
     // ask mode: a write must be denied when no approval service is composed
     // (the harness seam degrades ask → deny).
-    const result = await ctx.tools.execute({
-      signal,
-      callId: ToolCallId(`dsh-vault-ask-${++callCounter}`),
-      name: 'vault_add',
-      arguments: { title: 'Needs approval', apiKey: 'sk-3' },
-    })
+    const result = await executeToolOne(ctx, `dsh-vault-ask-${++callCounter}`, 'vault_add', { title: 'Needs approval', apiKey: 'sk-3' })
     assert.equal(result.isError, true)
     assert.match((result.error?.message ?? ''), /requires your confirmation/i)
 
     // Reads are unaffected in ask mode.
-    const search = await ctx.tools.execute({
-      signal,
-      callId: ToolCallId(`dsh-vault-ask-${++callCounter}`),
-      name: 'vault_search',
-      arguments: { query: 'x' },
-    })
+    const search = await executeToolOne(ctx, `dsh-vault-ask-${++callCounter}`, 'vault_search', { query: 'x' })
     assert.equal(search.isError, false)
   }, { accessMode: 'ask' })
 })
@@ -468,9 +446,7 @@ test('vault_lock/vault_unlock gate reads and writes', async () => {
     // Lock: subsequent reads must fail until unlock.
     const locked = await call(ctx, 'vault_lock', {})
     assert.equal(locked.locked, true)
-    const readAfterLock = await ctx.tools.execute({
-      signal, callId: ToolCallId(`dsh-vault-lk-${++callCounter}`), name: 'vault_get', arguments: { id },
-    })
+    const readAfterLock = await executeToolOne(ctx, `dsh-vault-lk-${++callCounter}`, 'vault_get', { id })
     assert.equal(readAfterLock.isError, true)
     assert.match((readAfterLock.error?.message ?? ''), /locked/i)
 
@@ -672,24 +648,14 @@ test('high-sensitivity entries require approval when read in ask mode', async ()
     const added = await gateway.add({ title: 'Bank vault', password: 'topsecret', sensitivity: 'high' })
 
     // ask mode: reading it must be denied (no approval service composed).
-    const result = await ctx.tools.execute({
-      signal,
-      callId: ToolCallId(`dsh-vault-hs-${++callCounter}`),
-      name: 'vault_get',
-      arguments: { id: added.id },
-    })
+    const result = await executeToolOne(ctx, `dsh-vault-hs-${++callCounter}`, 'vault_get', { id: added.id })
     assert.equal(result.isError, true)
     assert.match((result.error?.message ?? ''), /high-sensitivity/i)
 
     // auto mode: high-sensitivity reads STILL require confirmation (they are
     // always gated, unlike ordinary writes).
     await gateway.setAccessMode('auto')
-    const stillDenied = await ctx.tools.execute({
-      signal,
-      callId: ToolCallId(`dsh-vault-hs-${++callCounter}`),
-      name: 'vault_get',
-      arguments: { id: added.id },
-    })
+    const stillDenied = await executeToolOne(ctx, `dsh-vault-hs-${++callCounter}`, 'vault_get', { id: added.id })
     assert.equal(stillDenied.isError, true)
     assert.match((stillDenied.error?.message ?? ''), /high-sensitivity/i)
   }, { accessMode: 'ask' })
@@ -780,16 +746,10 @@ test('vault_recent lists newest entries first', async () => {
 test('vault_update rejects invalid typed fields', async () => {
   await withContext(async ctx => {
     const added = await call(ctx, 'vault_add', { title: 'Type check', password: 'pw' })
-    const bad = await ctx.tools.execute({
-      signal, callId: ToolCallId(`dsh-vault-tc-${++callCounter}`),
-      name: 'vault_update', arguments: { id: added.id as string, sensitivity: 'ultra' },
-    })
+    const bad = await executeToolOne(ctx, `dsh-vault-tc-${++callCounter}`, 'vault_update', { id: added.id as string, sensitivity: 'ultra' })
     assert.equal(bad.isError, true)
     assert.match((bad.error?.message ?? ''), /sensitivity/)
-    const badDays = await ctx.tools.execute({
-      signal, callId: ToolCallId(`dsh-vault-tc-${++callCounter}`),
-      name: 'vault_update', arguments: { id: added.id as string, rotationDays: 'soon' },
-    })
+    const badDays = await executeToolOne(ctx, `dsh-vault-tc-${++callCounter}`, 'vault_update', { id: added.id as string, rotationDays: 'soon' })
     assert.equal(badDays.isError, true)
   })
 })
@@ -874,10 +834,7 @@ test('vault_pin ranks the entry first and marks it favorite', async () => {
 
 test('vault_totp rejects invalid short secrets with a clear error', async () => {
   await withContext(async ctx => {
-    const r = await ctx.tools.execute({
-      signal, callId: ToolCallId(`dsh-vault-totp-${++callCounter}`),
-      name: 'vault_totp', arguments: { secret: 'ABC' },
-    })
+    const r = await executeToolOne(ctx, `dsh-vault-totp-${++callCounter}`, 'vault_totp', { secret: 'ABC' })
     assert.equal(r.isError, true)
     assert.match((r.error?.message ?? ''), /too short|invalid Base32/i)
   })
@@ -1030,10 +987,7 @@ test('vault_verify reports missing required fields', async () => {
 test('vault_purge refuses to purge an active entry without confirm', async () => {
   await withContext(async ctx => {
     const added = await call(ctx, 'vault_add', { title: 'Active', password: 'pw' })
-    const denied = await ctx.tools.execute({
-      signal, callId: ToolCallId(`dsh-vault-pg-${++callCounter}`),
-      name: 'vault_purge', arguments: { id: added.id as string },
-    })
+    const denied = await executeToolOne(ctx, `dsh-vault-pg-${++callCounter}`, 'vault_purge', { id: added.id as string })
     assert.equal(denied.isError, true)
     assert.match((denied.error?.message ?? ''), /ACTIVE/i)
     const ok = await call(ctx, 'vault_purge', { id: added.id as string, confirm: true }) as { purged: boolean }
@@ -2369,10 +2323,7 @@ test('vault_breach_check supports bounded concurrency', async () => {
     const r = await call(ctx, 'vault_breach_check', { concurrency: 2 }) as { checked: number; weak: Array<{ title: string }>; offline: boolean }
     assert.equal(r.checked, 2)
     assert.ok(r.weak.some(w => w.title === 'Conc1'))
-    const bad = await ctx.tools.execute({
-      signal, callId: ToolCallId(`dsh-vault-breach-${++callCounter}`),
-      name: 'vault_breach_check', arguments: { concurrency: 0 },
-    })
+    const bad = await executeToolOne(ctx, `dsh-vault-breach-${++callCounter}`, 'vault_breach_check', { concurrency: 0 })
     assert.equal(bad.isError, true)
   })
 })
@@ -2387,10 +2338,7 @@ test('vault_import_csv enforces a row safety limit', async () => {
     const rows = ['title,username,password']
     for (let i = 0; i < 5002; i++) rows.push(`t${i},u,pw`)
     await writeFile(file, rows.join('\n') + '\n')
-    const r = await ctx.tools.execute({
-      signal, callId: ToolCallId(`dsh-vault-csvlimit-${++callCounter}`),
-      name: 'vault_import_csv', arguments: { path: file },
-    })
+    const r = await executeToolOne(ctx, `dsh-vault-csvlimit-${++callCounter}`, 'vault_import_csv', { path: file })
     assert.equal(r.isError, true, 'over-limit import rejected')
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
@@ -2471,10 +2419,7 @@ test('vault_import rejects a future export format', async () => {
     // A plausible future document with an unsupported format number.
     await writeFile(file, JSON.stringify({ format: 999, kdf: {}, entries: [] }))
     process.env.DSH_VAULT_EXPORT_PW8 = 'export-pw-8'
-    const r = await ctx.tools.execute({
-      signal, callId: ToolCallId(`dsh-vault-fmt-${++callCounter}`),
-      name: 'vault_import', arguments: { path: file },
-    })
+    const r = await executeToolOne(ctx, `dsh-vault-fmt-${++callCounter}`, 'vault_import', { path: file })
     assert.equal(r.isError, true, 'future format rejected')
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
     delete process.env.DSH_VAULT_EXPORT_PW8
@@ -3034,7 +2979,7 @@ test('vault_session_import rejects duplicates and empty input', async () => {
   await withContext(async ctx => {
     await call(ctx, 'vault_session_import', { title: 'S', cookies: '[{"name":"a","value":"1","domain":"x.io"}]' })
     const run = async (name: string, args: Record<string, unknown>): Promise<{ isError: boolean }> =>
-      ctx.tools.execute({ signal, callId: ToolCallId(`dsh-vault-sess-${++callCounter}`), name, arguments: args })
+      executeToolOne(ctx, `dsh-vault-sess-${++callCounter}`, name, args)
     const dup = await run('vault_session_import', { title: 'S', cookies: '[{"name":"a","value":"1","domain":"x.io"}]' })
     assert.equal(dup.isError, true, 'duplicate title rejected')
     const empty = await run('vault_session_import', { title: 'E', cookies: 'not-cookies' })
@@ -3372,12 +3317,12 @@ test('ask mode gates ALL mutating tools (purge/notes/rename…), not just add/up
       ['vault_set_icon', { id: 'whatever', icon: '🦄' }],
       ['vault_apply_tags', { id: 'whatever', add: ['a'] }],
     ] as Array<[string, Record<string, unknown>]>) {
-      const r = await ctx.tools.execute({ signal, callId: ToolCallId(`dsh-vault-write-${++callCounter}`), name, arguments: args })
+      const r = await executeToolOne(ctx, `dsh-vault-write-${++callCounter}`, name, args)
       assert.equal(r.isError, true, `${name} should be gated in ask mode`)
       assert.match((r.error?.message ?? ''), /requires your confirmation/i, name)
     }
     // reads stay allowed
-    const read = await ctx.tools.execute({ signal, callId: ToolCallId(`dsh-vault-wr-${++callCounter}`), name: 'vault_search', arguments: { query: 'x' } })
+    const read = await executeToolOne(ctx, `dsh-vault-wr-${++callCounter}`, 'vault_search', { query: 'x' })
     assert.equal(read.isError, false)
   }, { accessMode: 'ask' })
 })
@@ -3390,7 +3335,7 @@ test('high-sensitivity clipboard read is gated like vault_get (ask and auto)', a
 
     const run = (mode: 'ask' | 'auto') => async (name: string, id: string) => {
       await gateway.setAccessMode(mode)
-      const r = await ctx.tools.execute({ signal, callId: ToolCallId(`dsh-vault-cb-${++callCounter}`), name, arguments: { id, field: 'password' } })
+      const r = await executeToolOne(ctx, `dsh-vault-cb-${++callCounter}`, name, { id, field: 'password' })
       return r
     }
     // high entry: denied in both ask and auto
@@ -3408,9 +3353,9 @@ test('high-sensitivity clipboard read is gated like vault_get (ask and auto)', a
 test('tool profiles gate registration: basic by default, switchable at runtime', async () => {
   await withContext(async ctx => {
     // basic (explicit): core CRUD works, bulk/io tools are simply not registered
-    const read = await ctx.tools.execute({ signal, callId: ToolCallId(`vault-tp-${++callCounter}`), name: 'vault_search', arguments: { query: 'x' } })
+    const read = await executeToolOne(ctx, `vault-tp-${++callCounter}`, 'vault_search', { query: 'x' })
     assert.equal(read.isError, false)
-    const blocked = await ctx.tools.execute({ signal, callId: ToolCallId(`vault-tp-${++callCounter}`), name: 'vault_export_csv', arguments: { path: '/tmp/x.csv', fields: [] } })
+    const blocked = await executeToolOne(ctx, `vault-tp-${++callCounter}`, 'vault_export_csv', { path: '/tmp/x.csv', fields: [] })
     assert.equal(blocked.isError, true, 'basic profile must not register vault_export_csv')
     assert.match((blocked.error?.message ?? ''), /not registered|unknown/i)
 
@@ -3418,15 +3363,15 @@ test('tool profiles gate registration: basic by default, switchable at runtime',
     const gateway = ctx.get('vault') as VaultPlugin.VaultGateway
     const full = await gateway.setToolProfile('full')
     assert.ok(full.tools > 100, `full profile registers many tools (got ${full.tools})`)
-    const ioNow = await ctx.tools.execute({ signal, callId: ToolCallId(`vault-tp-${++callCounter}`), name: 'vault_export_csv', arguments: { path: join(tmpdir(), `dsh-vault-tp-${Date.now()}.csv`), fields: [] } })
+    const ioNow = await executeToolOne(ctx, `vault-tp-${++callCounter}`, 'vault_export_csv', { path: join(tmpdir(), `dsh-vault-tp-${Date.now()}.csv`), fields: [] })
     assert.equal(ioNow.isError, false, 'full profile registers vault_export_csv')
 
     // custom: only the picked groups (io on, sessions off)
     const custom = await gateway.setToolProfile('custom', ['io'])
     assert.ok(custom.tools < full.tools, 'custom profile registers fewer tools than full')
-    const ioKeep = await ctx.tools.execute({ signal, callId: ToolCallId(`vault-tp-${++callCounter}`), name: 'vault_export_csv', arguments: { path: join(tmpdir(), `dsh-vault-tp2-${Date.now()}.csv`), fields: [] } })
+    const ioKeep = await executeToolOne(ctx, `vault-tp-${++callCounter}`, 'vault_export_csv', { path: join(tmpdir(), `dsh-vault-tp2-${Date.now()}.csv`), fields: [] })
     assert.equal(ioKeep.isError, false)
-    const sessOff = await ctx.tools.execute({ signal, callId: ToolCallId(`vault-tp-${++callCounter}`), name: 'vault_session_list', arguments: {} })
+    const sessOff = await executeToolOne(ctx, `vault-tp-${++callCounter}`, 'vault_session_list', {})
     assert.equal(sessOff.isError, true, 'sessions group is off in this custom profile')
   }, { tools: 'basic' })
 })

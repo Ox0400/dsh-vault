@@ -10,9 +10,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import * as VaultPlugin from '../src/index.ts'
+
+/** Execute one tool through the batch API and return its single result. */
+async function executeToolOne(
+  ctx: Context, callId: string, name: string, args: unknown,
+): Promise<{ isError: boolean; value?: unknown; error?: { message?: string } }> {
+  const batch = await ctx.tools.execute({
+    signal,
+    calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
+  })
+  return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
+}
+
 
 const signal = new AbortController().signal
 let callCounter = 0
@@ -23,8 +37,10 @@ async function withContext<T>(run: (ctx: Context, dir: string) => Promise<T>): P
   const prevDshHome = process.env.DSH_HOME
   process.env.DSH_HOME = join(dir, 'dsh-home')
   try {
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolExecutor)
     await ctx.plugin(VaultPlugin, { masterPassword: 'shared-test', path: join(dir, 'vault.json'), accessMode: 'auto', tools: 'full' })
     return await run(ctx, dir)
   } finally {
@@ -40,12 +56,7 @@ async function withContext<T>(run: (ctx: Context, dir: string) => Promise<T>): P
 
 /** Execute one tool by name and return its value (asserting success). */
 async function callTool(ctx: Context, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const result = await ctx.tools.execute({
-    signal,
-    callId: ToolCallId(`dsh-vault-shared-${++callCounter}`),
-    name,
-    arguments: args,
-  })
+  const result = await executeToolOne(ctx, `dsh-vault-shared-${++callCounter}`, name, args)
   expect(result.isError).toBe(false)
   return result.value as Record<string, unknown>
 }
