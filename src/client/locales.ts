@@ -534,6 +534,12 @@ export const en = {
   kindCookie: 'Session cookies',
   kindCard: 'Card',
   kindCustom: 'Custom',
+  cardSave: 'Save to vault',
+  cardSaving: 'Saving…',
+  cardApproved: 'Approved — the assistant stores it on its next step.',
+  cardSaved: 'Saved to the vault.',
+  cardAlreadySaved: 'An entry with this title already exists.',
+  cardDismissed: 'Not saved.',
 } as const
 
 export type VaultLocaleKey = keyof typeof en
@@ -1073,4 +1079,10 @@ export const zh: Record<VaultLocaleKey, string> = {
   kindCookie: '会话 Cookies',
   kindCard: '银行卡',
   kindCustom: '自定义',
+  cardSave: '保存到保险库',
+  cardSaving: '保存中…',
+  cardApproved: '已同意 — 助手会在下一步写入保险库。',
+  cardSaved: '已保存到保险库。',
+  cardAlreadySaved: '已有同名条目,无需重复保存。',
+  cardDismissed: '未保存。',
 }

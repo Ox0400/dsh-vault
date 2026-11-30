@@ -12,6 +12,9 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 // Type-only: pulls the SlotRegistry service merge (ctx.slots).
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
+import type {} from '@deepseek-ai/dsh-client-ui-action-cards/client'
+import { VAULT_CAPTURE_ACTION } from '../capture-action.ts'
+import { VaultCaptureCardBody } from './VaultCaptureCard.tsx'
 import { VaultSection, type VaultSectionInjected } from './VaultSection.tsx'
 import type { VaultSectionTypes } from './VaultSection.tsx'
 import { en, zh, type VaultLocaleKey } from './locales.ts'
@@ -140,6 +143,24 @@ export function apply(ctx: ClientContext): void {
     recoveryStatus: () => invoke<{ set: boolean; issuedAt?: number }>('recoveryStatus'),
     vaultRename: (from, to) => invoke<{ renamed: boolean; from?: string; to?: string; vaults: Array<{ name: string; active: boolean }>; note: string }>('vaultRename', { from, to }),
     vaultDelete: (name, confirm) => invoke<{ deleted: boolean; name?: string; active: string; vaults: Array<{ name: string; active: boolean }>; note: string }>('vaultDelete', { name, confirm }),
+  })
+
+  // Capture-card body: registered only where the card frame's registry exists,
+  // so a composition without action cards keeps this settings page mounted.
+  // The host and browser card services share the `actionCards` key, and a
+  // program holding both type faces resolves it to the host kind signature;
+  // the client registry's shape is stated here instead.
+  const bodies = (context: ClientContext): { register(descriptor: {
+    action: string
+    locale: string
+    Body: typeof VaultCaptureCardBody
+  }): () => void } => (context as unknown as { actionCards: never }).actionCards
+  ctx.inject(['actionCards'], (cardsCtx) => {
+    cardsCtx.effect(() => bodies(cardsCtx).register({
+      action: VAULT_CAPTURE_ACTION,
+      locale: NS,
+      Body: VaultCaptureCardBody,
+    }), 'dsh-vault: capture card body')
   })
 
   ctx.slots.inject('settings.section', () => ctx.slots.register({

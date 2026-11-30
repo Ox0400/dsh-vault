@@ -27,6 +27,7 @@ import { homedir } from 'node:os'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { envLinesFor, shellQuote, type EnvExportable } from './env-export.ts'
+import { VaultCaptureCard } from './action-card.ts'
 import { openVault, defaultVaultPath, type VaultEntry, type VaultEntryKind, type VaultEntryPatch, type VaultEntrySummary, type VaultStore, type CookieData } from './store.ts'
 import { totp, parseTotpSecret, hotp, base32Decode } from './totp.ts'
 import { generatePassword, generatePassphrase } from './password.ts'
@@ -278,25 +279,33 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     'vault_vault_delete',
     'vault_vault_rename',
   ])
-  /** Every tool definition declared below, registered selectively according to
-   * the active tool profile so the model's tool catalog stays small. */
+  /** Every tool definition declared below; each is registered once and its
+   *  profile group decides at step admission whether it is offered. */
   const allTools: Array<Parameters<typeof ctx.tools.register>[0]> = []
   const registerTool = (def: Parameters<typeof ctx.tools.register>[0]): void => { allTools.push(def) }
-  let toolDisposers: Array<() => void> = []
+  const registrationDisposers: Array<() => void> = []
   /** Resolve the active profile (persisted policy wins over config). */
   const toolProfileState = await sharedToolProfile(config)
   const toolProfileDir = dirname(resolveVaultPath(config))
   // Read through the shared table every time so a runtime switch (which
-  // replaces the entry) is picked up by the registration pass.
+  // replaces the entry) is picked up by the next step's admission.
   const activeProfile = (): ToolProfile => sharedToolProfiles.get(toolProfileDir)?.profile ?? toolProfileState.profile
   const activeToolGroups = (): string[] => sharedToolProfiles.get(toolProfileDir)?.groups ?? toolProfileState.groups
-  /** (Re)register exactly the tools allowed by the current profile. */
-  function applyToolProfile(): void {
-    for (const dispose of toolDisposers) { try { dispose() } catch { /* already gone */ } }
-    toolDisposers = []
+  /** Tools the current profile enables, without consulting the registry. */
+  const enabledToolDefinitions = (): typeof allTools => {
     const groups = enabledGroups(activeProfile(), activeToolGroups())
+    return allTools.filter(def => groups.has(toolGroup(def.name)))
+  }
+  /** Register every definition once, each with a step-time activation condition.
+   * A profile switch changes the NEXT step's declared set instead of replacing
+   * registrations mid-step, where a removed tool's pending calls would fail as
+   * UNKNOWN_TOOL (see the conditional-tools upgrade guide). */
+  function registerToolProfile(): void {
     for (const def of allTools) {
-      if (groups.has(toolGroup(def.name))) toolDisposers.push(ctx.tools.register(def))
+      const group = toolGroup(def.name)
+      registrationDisposers.push(ctx.tools.register(def, {
+        when: () => enabledGroups(activeProfile(), activeToolGroups()).has(group),
+      }))
     }
   }
 
@@ -417,6 +426,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // current access mode allows, and — when autoCapture is enabled — to detect
   // credentials in the conversation and offer to save them via vault_add.
   const systemPrompt = ctx.get('systemPrompt')
+  /** Whether this composition renders action cards, which decides how capture is offered.
+   * Read per assembly: the card registry may arrive after this plugin's apply. */
+  const captureCard = (): boolean => ctx.get('actionCards') !== undefined
   systemPrompt?.section({
     name: 'dsh-vault',
     order: 150,
@@ -444,9 +456,29 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       if (policy.autoCapture) {
         lines.push(
           'Auto-capture is ON: when the user shares an API key, token, password, or other credential in conversation',
-          '(e.g. "my npm token is npm_…", "use this GitHub PAT"), offer to store it with vault_add under a clear title.',
-          'Capture user preference: if they agree (or have previously agreed to auto-save), call vault_add immediately;',
-          'if they decline or it is unclear, do NOT store it. Never auto-save credentials that were not explicitly shared.',
+          '(e.g. "my npm token is npm_…", "use this GitHub PAT"), ask before storing it.',
+        )
+        if (captureCard()) {
+          lines.push(
+            'Ask with the action card: end your answer with exactly one fenced block like',
+            '',
+            '```action-card',
+            '{"action":"vault.save_credential","title":"Save this credential to the vault?","brief":"Stores the token you shared, encrypted at rest.","details":{"title":"GitHub token","kind":"api-key"}}',
+            '```',
+            '',
+            'The block carries the entry title (plus optional kind/username/host/url hints) ONLY — never the credential itself.',
+            'When the status notice reports that card as approved, call vault_add with the secret from the conversation;',
+            'already-saved means the title already exists, so do not duplicate it; if the card was dismissed, store nothing',
+            'and do not offer it again in this conversation.',
+          )
+        } else {
+          lines.push(
+            'Offer to store it with vault_add under a clear title, and ask the user first.',
+          )
+        }
+        lines.push(
+          'If they agree (or have previously agreed to auto-save), call vault_add immediately; if they decline or it is',
+          'unclear, do NOT store it. Never auto-save credentials that were not explicitly shared.',
         )
       } else {
         lines.push(
@@ -4441,13 +4473,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // user's own browser on their own machine; the RPC authority is
   // trusted-host/loopback (see packages/client/connection).
   /** Register the profile's tools now that every definition is collected, and
-   * hand the disposers to the fiber so an unload removes them. Runtime
-   * switches call the same applier through `reapplyToolProfile`. */
-  reapplyToolProfile = () => { applyToolProfile(); return toolDisposers.length }
-  applyToolProfile()
+   * hand the disposers to the fiber so an unload removes them. A runtime switch
+   * needs no re-registration: each step admits the newly enabled group. */
+  reapplyToolProfile = () => enabledToolDefinitions().length
+  registerToolProfile()
   ctx.effect(() => () => {
-    for (const dispose of toolDisposers) { try { dispose() } catch { /* noop */ } }
-    toolDisposers = []
+    for (const dispose of registrationDisposers) { try { dispose() } catch { /* noop */ } }
+    registrationDisposers.length = 0
   })
 
   ctx.plugin(VaultGateway, {
@@ -4456,6 +4488,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ...(config.name !== undefined ? { name: config.name } : {}),
     accessPolicy: policy,
   })
+
+  // Capture consent card: only compositions that provide the card registry get
+  // it (the Web app does); everywhere else the prose offer stays the surface.
+  if (ctx.get('actionCards') !== undefined) {
+    ctx.plugin(VaultCaptureCard, { loadStore: ensureStore, accessMode: () => policy.mode })
+  }
 }
 
 /**

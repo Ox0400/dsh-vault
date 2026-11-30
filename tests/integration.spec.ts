@@ -24,16 +24,39 @@ import * as VaultPlugin from '../src/index'
 async function executeToolOne(
   ctx: Context, callId: string, name: string, args: unknown,
 ): Promise<{ isError: boolean; value?: unknown; error?: { message?: string } }> {
-  const batch = await ctx.tools.execute({
-    signal,
-    calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
-  })
-  return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
+  // Vault tools are registered with a step-time condition, so a direct call
+  // needs the admitted set for the step it pretends to belong to. Resolve,
+  // execute and view must all name the same Agent object: the resolved set only
+  // serves the scope it was resolved for.
+  const toolSet = await ctx.tools.resolve({ agent: TOOL_AGENT, modelSelection: {} as never, signal })
+  try {
+    const batch = await ctx.tools.execute({
+      signal,
+      agent: TOOL_AGENT,
+      calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
+      toolSet,
+    })
+    return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
+  } finally {
+    toolSet.dispose()
+  }
 }
 
 
 const signal = new AbortController().signal
+/** One Agent stand-in whose scope the resolved step set belongs to. */
+const TOOL_AGENT = { id: 'dsh-vault-test-agent' } as never
 let callCounter = 0
+
+/** Names one step would declare under the current tool profile. */
+async function admittedToolNames(ctx: Context): Promise<string[]> {
+  const toolSet = await ctx.tools.resolve({ agent: TOOL_AGENT, modelSelection: {} as never, signal })
+  try {
+    return [...(toolSet.view(TOOL_AGENT)?.keys() ?? [])]
+  } finally {
+    toolSet.dispose()
+  }
+}
 
 async function withContext<T>(
   run: (ctx: Context, dir: string) => Promise<T>,
@@ -3348,6 +3371,27 @@ test('high-sensitivity clipboard read is gated like vault_get (ask and auto)', a
     const okNormal = await run('auto')('vault_clipboard', plain.id)
     assert.equal(okNormal.isError, false)
   }, { accessMode: 'ask' })
+})
+
+
+test('a profile switch changes the next step admission, not the registry', async () => {
+  await withContext(async ctx => {
+    const registered = ctx.tools.schemas().length
+    // basic: the io group is not admitted for a step
+    const basic = await admittedToolNames(ctx)
+    assert.ok(!basic.includes('vault_export_csv'), 'basic must not admit vault_export_csv')
+    assert.ok(basic.includes('vault_search'), 'basic admits the core search tool')
+
+    // Switching replaces no registrations: the next step's admission moves.
+    const gateway = ctx.get('vault') as VaultPlugin.VaultGateway
+    const switched = await gateway.setToolProfile('custom', ['io'])
+    assert.ok(switched.tools > 0)
+    const io = await admittedToolNames(ctx)
+    assert.ok(io.includes('vault_export_csv'), 'custom(io) admits vault_export_csv on the next step')
+    assert.ok(io.includes('vault_search'), 'custom always keeps the core group')
+    assert.ok(!io.includes('vault_session_list'), 'custom(io) does not admit the sessions group')
+    assert.equal(ctx.tools.schemas().length, registered, 'switching profiles must not re-register tools')
+  }, { tools: 'basic' })
 })
 
 test('tool profiles gate registration: basic by default, switchable at runtime', async () => {

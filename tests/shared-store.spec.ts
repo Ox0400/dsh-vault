@@ -20,15 +20,28 @@ import * as VaultPlugin from '../src/index.ts'
 async function executeToolOne(
   ctx: Context, callId: string, name: string, args: unknown,
 ): Promise<{ isError: boolean; value?: unknown; error?: { message?: string } }> {
-  const batch = await ctx.tools.execute({
-    signal,
-    calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
-  })
-  return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
+  // Vault tools are registered with a step-time condition, so a direct call
+  // needs the admitted set for the step it pretends to belong to. Resolve,
+  // execute and view must all name the same Agent object: the resolved set only
+  // serves the scope it was resolved for.
+  const toolSet = await ctx.tools.resolve({ agent: TOOL_AGENT, modelSelection: {} as never, signal })
+  try {
+    const batch = await ctx.tools.execute({
+      signal,
+      agent: TOOL_AGENT,
+      calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
+      toolSet,
+    })
+    return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
+  } finally {
+    toolSet.dispose()
+  }
 }
 
 
 const signal = new AbortController().signal
+/** One Agent stand-in whose scope the resolved step set belongs to. */
+const TOOL_AGENT = { id: 'dsh-vault-test-agent' } as never
 let callCounter = 0
 
 async function withContext<T>(run: (ctx: Context, dir: string) => Promise<T>): Promise<T> {
