@@ -11,9 +11,10 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import { provideTestSessionData } from './test-support.ts'
 
 /** Remove a temp dir, retrying briefly when a best-effort async auto-backup
  * (fire-and-forget) is still writing backup files into it during teardown. */
@@ -34,10 +35,11 @@ async function withGateway<T>(run: (gateway: VaultGateway) => Promise<T>): Promi
   const ctx = new Context()
   const dir = await mkdtemp(join(tmpdir(), 'dsh-vault-gw-'))
   try {
+    provideTestSessionData(ctx)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(VaultGateway, { masterPassword: 'gw-test', path: join(dir, 'vault.json') })
     const gateway = ctx.get('vault') as VaultGateway
     return await run(gateway)
@@ -448,10 +450,11 @@ test('VaultGateway backup/backups follow the ACTIVE vault after switchVault', as
     const previousHome = process.env.DSH_HOME
     process.env.DSH_HOME = dir
     try {
+      provideTestSessionData(ctx)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(VaultGateway, { masterPassword: 'gw-test', name: 'alpha' })
       const gw = ctx.get('vault') as VaultGateway
       await gw.add({ title: 'A', username: 'a', password: 'x' })
@@ -980,10 +983,11 @@ test('VaultGateway vaultRename / vaultDelete manage named vaults', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-vault-rn-'))
   process.env.DSH_HOME = dir
   try {
+    provideTestSessionData(ctx)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(VaultGateway, { masterPassword: 'gw-test', name: a })
     const gw = ctx.get('vault') as VaultGateway
     await gw.add({ title: 'InA', username: 'a', password: 'x' })

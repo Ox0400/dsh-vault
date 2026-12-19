@@ -13,8 +13,11 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 // Type-only: pulls the SlotRegistry service merge (ctx.slots).
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-action-cards/client'
+import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
+import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import { VAULT_CAPTURE_ACTION } from '../capture-action.ts'
 import { VaultCaptureCardBody } from './VaultCaptureCard.tsx'
+import { VaultPanel, VaultPanelIcon } from './VaultPanel.tsx'
 import { VaultSection, type VaultSectionInjected } from './VaultSection.tsx'
 import type { VaultSectionTypes } from './VaultSection.tsx'
 import { en, zh, type VaultLocaleKey } from './locales.ts'
@@ -32,6 +35,9 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 /** Dictionary namespace owned by this plugin. */
 export const NS = 'settings.vault'
+
+/** The id shared by the sidebar entry and the main panel it opens. */
+export const PANEL_ID = 'vault' as MainPanelId
 
 /** Services required by the Settings registration and the RPC face. */
 export const inject = ['slots', 'locale', 'connection']
@@ -170,4 +176,21 @@ export function apply(ctx: ClientContext): void {
     label: () => t('nav'),
     inject: injected,
   }, VaultSection))
+
+  // Direct sidebar entry: opening it selects the Vault main panel without
+  // going through Settings. The order puts it after Code Review and before the
+  // sidebar's More menu.
+  ctx.slots.inject('main', () => ctx.slots.register({
+    name: 'main',
+    key: PANEL_ID,
+    locale: NS,
+    inject: injected,
+  }, VaultPanel))
+  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+    name: 'sidebar.panellist',
+    id: PANEL_ID,
+    order: 30,
+    label: () => t('nav'),
+    locale: NS,
+  }, VaultPanelIcon))
 }

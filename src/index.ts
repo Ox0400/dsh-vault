@@ -18,7 +18,9 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import Schema from '@deepseek-ai/schemastery'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { readFile, writeFile, mkdir, readdir, unlink, rename as renameFile } from 'node:fs/promises'
@@ -284,6 +286,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const allTools: Array<Parameters<typeof ctx.tools.register>[0]> = []
   const registerTool = (def: Parameters<typeof ctx.tools.register>[0]): void => { allTools.push(def) }
   const registrationDisposers: Array<() => void> = []
+  /** Per-Agent tool registry: every definition is registered once, and the
+   *  active profile selects the names each Agent sees on its next step. */
+  const toolRegistry = new AgentToolRegistry()
   /** Resolve the active profile (persisted policy wins over config). */
   const toolProfileState = await sharedToolProfile(config)
   const toolProfileDir = dirname(resolveVaultPath(config))
@@ -296,17 +301,33 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     const groups = enabledGroups(activeProfile(), activeToolGroups())
     return allTools.filter(def => groups.has(toolGroup(def.name)))
   }
-  /** Register every definition once, each with a step-time activation condition.
-   * A profile switch changes the NEXT step's declared set instead of replacing
-   * registrations mid-step, where a removed tool's pending calls would fail as
-   * UNKNOWN_TOOL (see the conditional-tools upgrade guide). */
-  function registerToolProfile(): void {
-    for (const def of allTools) {
-      const group = toolGroup(def.name)
-      registrationDisposers.push(ctx.tools.register(def, {
-        when: () => enabledGroups(activeProfile(), activeToolGroups()).has(group),
-      }))
+  /** Names the active profile enables, in declaration order. */
+  const enabledToolNames = (): string[] => enabledToolDefinitions().map(def => def.name)
+  /** Set one Agent's visible tools to the current profile. */
+  const applyProfileToAgent = (agent: Agent): void => {
+    try {
+      toolRegistry.set(agent, enabledToolNames())
+    } catch {
+      // An Agent disposed between listing and updating needs no set.
     }
+  }
+  /** Set every live Agent's visible tools to the current profile. */
+  const applyProfileToAgents = (): void => {
+    for (const agent of ctx.get('agents')?.list() ?? []) applyProfileToAgent(agent)
+  }
+  /** Register every definition once and include the per-Agent registry. A
+   * profile switch changes each Agent's NEXT step's declared set instead of
+   * replacing registrations mid-step, where a removed tool's pending calls
+   * would fail as UNKNOWN_TOOL. */
+  function registerToolProfile(): void {
+    for (const def of allTools) registrationDisposers.push(toolRegistry.register(def))
+    registrationDisposers.push(ctx.tools.include(toolRegistry))
+    // Agents created before this plugin loaded receive no creation event, so
+    // sync the live ones; later agents are admitted on creation.
+    ctx.inject(['agents'], (agentCtx) => {
+      for (const agent of agentCtx.agents.list()) applyProfileToAgent(agent)
+      agentCtx.on('agent/created', ({ agent }) => { applyProfileToAgent(agent) })
+    })
   }
 
 
@@ -4474,8 +4495,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   // trusted-host/loopback (see packages/client/connection).
   /** Register the profile's tools now that every definition is collected, and
    * hand the disposers to the fiber so an unload removes them. A runtime switch
-   * needs no re-registration: each step admits the newly enabled group. */
-  reapplyToolProfile = () => enabledToolDefinitions().length
+   * needs no re-registration: it updates every live Agent's next step. */
+  reapplyToolProfile = () => {
+    applyProfileToAgents()
+    return enabledToolDefinitions().length
+  }
   registerToolProfile()
   ctx.effect(() => () => {
     for (const dispose of registrationDisposers) { try { dispose() } catch { /* noop */ } }
@@ -6058,14 +6082,20 @@ function resolveMasterPassword(config: Config): string {
   if (config.masterPasswordEnv !== undefined) {
     const fromEnv = process.env[config.masterPasswordEnv]
     if (fromEnv === undefined || fromEnv.length === 0) {
-      throw new Error(`dsh-vault: environment variable ${config.masterPasswordEnv} is not set`)
+      throw new Error(
+        `dsh-vault: environment variable ${config.masterPasswordEnv} is not set — configure the master key (set ${config.masterPasswordEnv} or masterPassword) or another secure method, then restart DSH. `
+        + `需要先配置主密钥（设置环境变量 ${config.masterPasswordEnv} 或配置 masterPassword），或使用其他安全方式，然后重启 DSH。`,
+      )
     }
     return fromEnv
   }
   if (config.masterPassword !== undefined && config.masterPassword.length > 0) {
     return config.masterPassword
   }
-  throw new Error('dsh-vault: configure masterPassword or masterPasswordEnv to unlock the vault')
+  throw new Error(
+    'dsh-vault: configure masterPassword or masterPasswordEnv to unlock the vault — configure the master key or another secure method, then restart DSH. '
+    + '需要先配置主密钥（masterPassword 或 DSH_VAULT_PASSWORD 环境变量），或使用其他安全方式，然后重启 DSH。',
+  )
 }
 
 /** Resolve the export/import password from the configured environment

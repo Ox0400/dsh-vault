@@ -10,32 +10,23 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import * as VaultPlugin from '../src/index.ts'
+import { provideTestAgents, provideTestSessionData } from './test-support.ts'
 
 /** Execute one tool through the batch API and return its single result. */
 async function executeToolOne(
   ctx: Context, callId: string, name: string, args: unknown,
 ): Promise<{ isError: boolean; value?: unknown; error?: { message?: string } }> {
-  // Vault tools are registered with a step-time condition, so a direct call
-  // needs the admitted set for the step it pretends to belong to. Resolve,
-  // execute and view must all name the same Agent object: the resolved set only
-  // serves the scope it was resolved for.
-  const toolSet = await ctx.tools.resolve({ agent: TOOL_AGENT, modelSelection: {} as never, signal })
-  try {
-    const batch = await ctx.tools.execute({
-      signal,
-      agent: TOOL_AGENT,
-      calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
-      toolSet,
-    })
-    return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
-  } finally {
-    toolSet.dispose()
-  }
+  const batch = await ctx.tools.execute({
+    signal,
+    agent: TOOL_AGENT,
+    calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
+  })
+  return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
 }
 
 
@@ -50,10 +41,12 @@ async function withContext<T>(run: (ctx: Context, dir: string) => Promise<T>): P
   const prevDshHome = process.env.DSH_HOME
   process.env.DSH_HOME = join(dir, 'dsh-home')
   try {
+    provideTestSessionData(ctx)
+    provideTestAgents(ctx, TOOL_AGENT)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(VaultPlugin, { masterPassword: 'shared-test', path: join(dir, 'vault.json'), accessMode: 'auto', tools: 'full' })
     return await run(ctx, dir)
   } finally {

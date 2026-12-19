@@ -14,32 +14,23 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import * as VaultPlugin from '../src/index'
+import { provideTestAgents, provideTestSessionData } from './test-support.ts'
 
 /** Execute one tool through the batch API and return its single result. */
 async function executeToolOne(
   ctx: Context, callId: string, name: string, args: unknown,
 ): Promise<{ isError: boolean; value?: unknown; error?: { message?: string } }> {
-  // Vault tools are registered with a step-time condition, so a direct call
-  // needs the admitted set for the step it pretends to belong to. Resolve,
-  // execute and view must all name the same Agent object: the resolved set only
-  // serves the scope it was resolved for.
-  const toolSet = await ctx.tools.resolve({ agent: TOOL_AGENT, modelSelection: {} as never, signal })
-  try {
-    const batch = await ctx.tools.execute({
-      signal,
-      agent: TOOL_AGENT,
-      calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
-      toolSet,
-    })
-    return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
-  } finally {
-    toolSet.dispose()
-  }
+  const batch = await ctx.tools.execute({
+    signal,
+    agent: TOOL_AGENT,
+    calls: [{ type: 'tool-call', id: ToolCallId(callId), name, arguments: JSON.stringify(args) }],
+  })
+  return batch.results[0]!.result as { isError: boolean; value?: unknown; error?: { message?: string } }
 }
 
 
@@ -50,12 +41,7 @@ let callCounter = 0
 
 /** Names one step would declare under the current tool profile. */
 async function admittedToolNames(ctx: Context): Promise<string[]> {
-  const toolSet = await ctx.tools.resolve({ agent: TOOL_AGENT, modelSelection: {} as never, signal })
-  try {
-    return [...(toolSet.view(TOOL_AGENT)?.keys() ?? [])]
-  } finally {
-    toolSet.dispose()
-  }
+  return ctx.tools.getAll(TOOL_AGENT).map(t => t.name)
 }
 
 async function withContext<T>(
@@ -69,10 +55,12 @@ async function withContext<T>(
   const prevDshHome = process.env.DSH_HOME
   process.env.DSH_HOME = join(dir, 'dsh-home')
   try {
+    provideTestSessionData(ctx)
+    provideTestAgents(ctx, TOOL_AGENT)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     // CRUD tests assume writes succeed; the access-mode tests pass their own
     // accessMode explicitly. Default to 'auto' here (no approval prompts).
     const mountConfig: Record<string, unknown> = {
@@ -130,7 +118,7 @@ function parseCsvLine(line: string): string[] {
 
 test('dsh-vault registers all tools in the registry', async () => {
   await withContext(async ctx => {
-    const names = ctx.tools.schemas().map(entry => entry.name).sort()
+    const names = ctx.tools.getAll().map(entry => entry.name).sort()
     assert.deepEqual(names, [
       'vault_add',
       'vault_apply_tags',
@@ -352,7 +340,7 @@ test('vault_search enforces a sane limit and vault_update renames entries', asyn
 test('vault_totp rejects calls with a now override', async () => {
   await withContext(async ctx => {
     await call(ctx, 'vault_add', { title: '2FA', otpSecret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' })
-    const tools = ctx.tools.schemas().find(t => t.name === 'vault_totp')!
+    const tools = ctx.tools.getAll().find(t => t.name === 'vault_totp')!
     assert.ok(!('now' in tools.parameters), 'vault_totp must not expose the internal now override')
   })
 })
@@ -360,13 +348,19 @@ test('vault_totp rejects calls with a now override', async () => {
 test('vault requires a master password at configuration time', async () => {
   const ctx = new Context()
   try {
+    provideTestSessionData(ctx)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await assert.rejects(
       async () => { await ctx.plugin(VaultPlugin, {}) },
-      /configure masterPassword or masterPasswordEnv/,
+      /configure masterPassword or masterPasswordEnv[\s\S]*需要先配置主密钥[\s\S]*重启 DSH/,
+    )
+    delete process.env.DSH_VAULT_TEST_MISSING
+    await assert.rejects(
+      async () => { await ctx.plugin(VaultPlugin, { masterPasswordEnv: 'DSH_VAULT_TEST_MISSING' }) },
+      /environment variable DSH_VAULT_TEST_MISSING is not set[\s\S]*需要先配置主密钥[\s\S]*重启 DSH/,
     )
   } finally {
     ctx.registry.delete(VaultPlugin)
@@ -3376,7 +3370,7 @@ test('high-sensitivity clipboard read is gated like vault_get (ask and auto)', a
 
 test('a profile switch changes the next step admission, not the registry', async () => {
   await withContext(async ctx => {
-    const registered = ctx.tools.schemas().length
+    const registered = ctx.tools.getAll().length
     // basic: the io group is not admitted for a step
     const basic = await admittedToolNames(ctx)
     assert.ok(!basic.includes('vault_export_csv'), 'basic must not admit vault_export_csv')
@@ -3390,7 +3384,7 @@ test('a profile switch changes the next step admission, not the registry', async
     assert.ok(io.includes('vault_export_csv'), 'custom(io) admits vault_export_csv on the next step')
     assert.ok(io.includes('vault_search'), 'custom always keeps the core group')
     assert.ok(!io.includes('vault_session_list'), 'custom(io) does not admit the sessions group')
-    assert.equal(ctx.tools.schemas().length, registered, 'switching profiles must not re-register tools')
+    assert.equal(ctx.tools.getAll().length, registered, 'switching profiles must not re-register tools')
   }, { tools: 'basic' })
 })
 

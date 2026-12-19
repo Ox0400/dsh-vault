@@ -185,7 +185,7 @@ Backups, vault switching, rekeying, recovery codes and system search.
 
 dsh-vault is a **bundle** (a package declaring `dsh.bundle`): once installed into a profile, its `cordis.patch.yml` automatically inserts the `vault` plugin row (referenced by package name `dsh-vault`; the master password is injected via the `DSH_VAULT_PASSWORD` environment variable). The package ships a self-contained build script — git installs compile `lib/` automatically.
 
-**DSH compatibility:** the manifest declares `engines.dsh: ^0.2.3-alpha.2`, the release this build is verified against. That declaration alone decides the compatibility check (DSH peers are then ignored), so an older DSH refuses the plugin with `incompatible-version` instead of failing at runtime. Outgoing approvals carry localized prompt text (`displayReason`), and the browser half ships styles through the deferred stylesheet metadata the Web renderer owns.
+**DSH compatibility:** the manifest declares `engines.dsh: ^0.3.0-rc.3`, the release this build is verified against. That declaration alone decides the compatibility check (DSH peers are then ignored), so an older DSH refuses the plugin with `incompatible-version` instead of failing at runtime. The client compiles against React 19, outgoing approvals carry localized prompt text (`displayReason`), tool profiles are admitted per Agent through `AgentToolRegistry`, and the browser half ships styles through the deferred stylesheet metadata the Web renderer owns.
 
 All four install paths below are **verified end-to-end** (install → bundle layer recognized → plugin activates with all 7 `vault_*` tools registered → real `vault_add`/`vault_get` round trip → uninstall removes the layer):
 

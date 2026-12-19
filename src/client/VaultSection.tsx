@@ -411,7 +411,7 @@ function autoIconFor(url: string | undefined): string {
 
 type ViewState =
   | { readonly status: 'loading' }
-  | { readonly status: 'error'; readonly reason?: string }
+  | { readonly status: 'error'; readonly reason?: string; readonly setupRequired?: boolean }
   | { readonly status: 'ready'; readonly entries: VaultSummaryWire[] }
 
 type EditorState =
@@ -602,6 +602,17 @@ export function VaultSection(props: VaultSectionProps): ReactNode {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
   }
 
+  /** Whether an RPC failure means the vault host plugin has not started yet
+   * (typically: the master key / DSH_VAULT_PASSWORD was not configured). */
+  function isMasterKeyIssue(err: unknown): boolean {
+    const raw = err instanceof Error ? err.message : String(err ?? '')
+    const clean = raw.replace(/^vault\.[a-z]+ failed: [^:]+: /i, '')
+    return /transport failure for \/api\/vault\/[^ ]*.*(?:http (?:401|404)|not found)/i.test(raw)
+      || /environment variable .+ is not set/i.test(clean)
+      || /configure masterPassword or masterPasswordEnv/i.test(clean)
+      || /master key/i.test(clean)
+  }
+
   /** Turn an RPC/Error failure into a specific, localized message instead of
    * the generic "operation failed" copy. The RPC channel wraps errors as
    * `vault.<method> failed: <code>: <message>`; unwrap and map the common
@@ -613,6 +624,7 @@ export function VaultSection(props: VaultSectionProps): ReactNode {
     if (/title must not be empty/i.test(clean)) return t('errTitleEmpty')
     if (/invalid vault name/i.test(clean)) return t('errInvalidVaultName')
     if (/disabled in readonly mode/i.test(clean)) return t('errReadonly')
+    if (isMasterKeyIssue(err)) return t('errMasterKeyMissing')
     if (clean.length === 0) return t('error')
     return t('errDetail').replace('{detail}', clean)
   }
@@ -1569,7 +1581,7 @@ export function VaultSection(props: VaultSectionProps): ReactNode {
         setLocked(true)
         setState({ status: 'ready', entries: [] })
       } else {
-        setState({ status: 'error', reason: errText(err) })
+        setState({ status: 'error', reason: errText(err), setupRequired: isMasterKeyIssue(err) })
       }
     }
   }, [list, search, query, refreshMeta])
@@ -2577,7 +2589,15 @@ export function VaultSection(props: VaultSectionProps): ReactNode {
       )}
 
       {state.status === 'loading' && <p className={css.status}>{t('loading')}</p>}
-      {state.status === 'error' && (
+      {state.status === 'error' && state.setupRequired === true && (
+        <div role="alert" className={css.lockedBanner}>
+          <p><strong>{t('errMasterKeyTitle')}</strong></p>
+          <p>{state.reason ?? t('errMasterKeyMissing')}</p>
+          <p>{t('errMasterKeySteps')}</p>
+          <button type="button" className={css.retryButton} onClick={() => void refresh()}>{t('retry')}</button>
+        </div>
+      )}
+      {state.status === 'error' && state.setupRequired !== true && (
         <p role="alert" className={css.error}>
           {state.reason ?? t('error')}{' '}
           <button type="button" className={css.retryButton} onClick={() => void refresh()}>{t('retry')}</button>
